@@ -1,0 +1,139 @@
+diff --git a/noice.c b/noice.c
+index 41df8d9..2b0aaff 100644
+--- a/noice.c
++++ b/noice.c
+@@ -316,7 +316,8 @@ int
+ nextsel(char **run, char **env)
+ {
+ 	int c, i;
+-
++	
++	timeout(100);
+ 	c = xgetch();
+ 	if (c == 033)
+ 		c = META(xgetch());
+@@ -569,7 +570,7 @@ redraw(char *path)
+ }
+ 
+ void
+-browse(char *ipath, char *ifilter)
++browse(char *ipath, char *ifilter, char *fifo_path_arg)
+ {
+ 	char path[PATH_MAX], oldpath[PATH_MAX], newpath[PATH_MAX];
+ 	char fltr[LINE_MAX];
+@@ -577,10 +578,16 @@ browse(char *ipath, char *ifilter)
+ 	struct stat sb;
+ 	regex_t re;
+ 	int r, fd;
++	int fifo_fd = -1;
+ 
+ 	strlcpy(path, ipath, sizeof(path));
+ 	strlcpy(fltr, ifilter, sizeof(fltr));
+ 	oldpath[0] = '\0';
++	
++	if (fifo_path_arg != NULL)
++		fifo_fd = open(fifo_path_arg, O_RDWR | O_NONBLOCK);
++	char fifo_path[PATH_MAX];
++
+ begin:
+ 	r = populate(path, oldpath, fltr);
+ 	if (r == -1) {
+@@ -594,6 +601,7 @@ nochange:
+ 		switch (nextsel(&run, &env)) {
+ 		case SEL_QUIT:
+ 			dentfree(dents);
++			if (fifo_fd >= 0) close(fifo_fd);
+ 			return;
+ 		case SEL_BACK:
+ 			/* There is no going back */
+@@ -642,6 +650,9 @@ nochange:
+ 					goto nochange;
+ 				}
+ 				strlcpy(path, newpath, sizeof(path));
++				/* Run nopen for the selected folder */
++				run = xgetenv("NOPEN", NOPEN);
++				spawnlp(path, run, run, path, (void *)0);
+ 				/* Reset filter */
+ 				strlcpy(fltr, ifilter, sizeof(fltr));
+ 				goto begin;
+@@ -654,7 +665,7 @@ nochange:
+ 					info("Failed to execute plumber");
+ 					goto nochange;
+ 				}
+-				continue;
++				goto begin;
+ 			default:
+ 				info("Unsupported file");
+ 				goto nochange;
+@@ -791,13 +802,28 @@ nochange:
+ 			spawnlp(NULL, idlecmd, idlecmd, (void *)0);
+ 			initcurses();
+ 		}
++
++		/* Read from FIFO */
++		if (fifo_fd != -1) 
++		{
++			ssize_t n = read(fifo_fd, fifo_path, sizeof(fifo_path) - 1);
++			if (n > 0) {
++    			fifo_path[n] = '\0';
++    			if (fifo_path[n - 1] == '\n') fifo_path[n - 1] = '\0';
++    			if (canopendir(fifo_path)) {
++        			strlcpy(path, fifo_path, sizeof(path)); 
++        			strlcpy(fltr, ifilter, sizeof(fltr));
++        			goto begin;
++    			}
++			}
++		}
+ 	}
+ }
+ 
+ void
+ usage(void)
+ {
+-	fprintf(stderr, "usage: %s [-c] [dir]\n", argv0);
++	fprintf(stderr, "usage: %s [-f /path/to/fifo][-c] [dir]\n", argv0);
+ 	exit(1);
+ }
+ 
+@@ -806,11 +832,15 @@ main(int argc, char *argv[])
+ {
+ 	char cwd[PATH_MAX], *ipath;
+ 	char *ifilter;
++	char *fifo_path;
+ 
+ 	ARGBEGIN {
+ 	case 'c':
+ 		usecolor = 1;
+ 		break;
++	case 'f':
++		fifo_path = EARGF(usage());
++		break;
+ 	default:
+ 		usage();
+ 	} ARGEND
+@@ -847,7 +877,7 @@ main(int argc, char *argv[])
+ 	/* Set locale before curses setup */
+ 	setlocale(LC_ALL, "");
+ 	initcurses();
+-	browse(ipath, ifilter);
++	browse(ipath, ifilter, fifo_path);
+ 	exitcurses();
+ 	exit(0);
+-}
++}
+\ No newline at end of file
+diff --git a/nopenconf.def.h b/nopenconf.def.h
+index b1c42f8..57c4de8 100644
+--- a/nopenconf.def.h
++++ b/nopenconf.def.h
+@@ -7,5 +7,9 @@ struct rule rules[] = {
+ 	{ .regex = "\\.(html|svg)$", .file = "firefox", .argv = { "firefox", "{}", NULL } },
+ 	{ .regex = "\\.pdf$", .file = "mupdf", .argv = { "mupdf", "{}", NULL} },
+ 	{ .regex = "\\.sh$", .file = "sh", .argv = { "sh", "{}", NULL} },
+-	{ .regex = ".", .file = "less", .argv = { "less", "{}", NULL } },
++	{ 
++    .regex = "^/home/azetura-one/?$", 
++    .file = "sh", 
++    .argv = { "sh", "-c", "echo '/root/instuments/photo' > /tmp/noice.fifo", NULL } 
++	},
+ };

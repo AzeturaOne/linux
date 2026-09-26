@@ -1,0 +1,434 @@
+diff --git a/common.mk b/common.mk
+index 63f5413..1889320 100644
+--- a/common.mk
++++ b/common.mk
+@@ -6,7 +6,7 @@ CPPFLAGS = -D_POSIX_C_SOURCE=200809L -Isource/include
+ OUT = wsxwm
+ SRC = source/wsxwm.c source/util.c
+ 
+-PKGS = swc wayland-server xkbcommon libinput pixman-1 libdrm wld libudev xcb xcb-composite xcb-ewmh xcb-icccm
++PKGS = swc wayland-server xkbcommon libinput pixman-1 libdrm wld libudev
+ 
+ all: $(OUT)
+ 
+diff --git a/source/config.h b/source/config.h
+index fe50d49..76a8e1a 100644
+--- a/source/config.h
++++ b/source/config.h
+@@ -9,14 +9,15 @@
+ 
+ static const struct config cfg = {
+ 	.motion_throttle_hz = 85,
+-	.border_col_active = 0xffed953e,
++	.border_col_active = 0xff295ab6,
+ 	.border_col_normal = 0xff444444,
+-	.border_width = 1,
++	.border_width = 5,
+ 	.master_width = 60,  /* % of screen */
+-	.gaps = 0,
++	.gaps = 10,
++	.mode = THREE_COLOMN,
+ };
+ 
+-static const char* termcmd[] = { "havoc", NULL };
++static const char* termcmd[] = { "st-wl", NULL };
+ static const char* menucmd[] = { "neumenu_run", NULL };
+ static struct bind binds[] = {
+ 	/* keyboard */
+@@ -56,6 +57,10 @@ static struct bind binds[] = {
+ 	{ SWC_BINDING_KEY,    MOD4|SHFT,  XKB_KEY_7,      { .u = 7 },       workspace_moveto },
+ 	{ SWC_BINDING_KEY,    MOD4|SHFT,  XKB_KEY_8,      { .u = 8 },       workspace_moveto },
+ 	{ SWC_BINDING_KEY,    MOD4|SHFT,  XKB_KEY_9,      { .u = 9 },       workspace_moveto },
++
++	/* hide and show*/
++	{ SWC_BINDING_KEY,    MOD4,       XKB_KEY_Left,   { .i = LEFT},     change_window_visibility },
++	{ SWC_BINDING_KEY,    MOD4,       XKB_KEY_Right,  { .i = RIGHT},     change_window_visibility },
+ };
+ 
+ #endif /* CONFIG_H */
+diff --git a/source/include/types.h b/source/include/types.h
+index 2d745d8..c3d48d3 100644
+--- a/source/include/types.h
++++ b/source/include/types.h
+@@ -20,6 +20,25 @@ enum {
+ 	CTRL = SWC_MOD_CTRL,
+ };
+ 
++enum mode {
++	MASTER_STACK = 0,
++	THREE_COLOMN = 1,
++};
++
++enum slot {
++	NONE   = 0,
++	LEFT   = 1,
++	RIGHT  = 2,
++	MASTER = 3,
++};
++
++enum layout {
++	MASTER_ONLY  = 0,
++	LEFT_MASTER  = 1,
++	RIGHT_MASTER = 2,
++	ALL  		 = 3,
++};
++
+ union arg {
+ 	int            i;
+ 	uint32_t       u;
+@@ -36,6 +55,8 @@ struct bind {
+ };
+ 
+ struct client {
++	bool		   hidden;
++	enum slot	   slot;
+ 	struct wl_list tiled_link;
+ 	struct wl_list float_link;
+ 	struct swc_window* win;
+@@ -58,6 +79,7 @@ struct config {
+ 	uint32_t       border_col_normal;
+ 	uint32_t       border_width;
+ 	uint32_t       gaps;
++	enum mode      mode;
+ };
+ 
+ struct grab {
+diff --git a/source/include/wsxwm.h b/source/include/wsxwm.h
+index 126f1a0..f0f92ba 100644
+--- a/source/include/wsxwm.h
++++ b/source/include/wsxwm.h
+@@ -22,6 +22,7 @@ extern void toggle_float(void* data, uint32_t time, uint32_t value, uint32_t sta
+ extern void toggle_float_global(void* data, uint32_t time, uint32_t value, uint32_t state);
+ extern void workspace_goto(void* data, uint32_t time, uint32_t value, uint32_t state);
+ extern void workspace_moveto(void* data, uint32_t time, uint32_t value, uint32_t state);
++extern void change_window_visibility(void* data, uint32_t time, uint32_t value, uint32_t state);
+ 
+ extern struct wm wm;
+ 
+diff --git a/source/wsxwm.c b/source/wsxwm.c
+index 1a87196..a69b020 100644
+--- a/source/wsxwm.c
++++ b/source/wsxwm.c
+@@ -22,6 +22,8 @@ static void setup(void);
+ static void setup_binds(void);
+ static void set_floating(struct client* c, bool floating, bool raise);
+ static void tile(struct screen* s);
++static void tile_master_stack(struct screen* s);
++static void tile_three_columns(struct screen* s);
+ 
+ /* master width in px */
+ static uint32_t master_width = 0;
+@@ -113,7 +115,10 @@ static void on_win_destroy(void* data)
+ 		focus(next, true);
+ 	}
+ 
+-	tile(c->scr);
++	if (cfg.mode == MASTER_STACK)
++		tile(c->scr);
++	else if (cfg.mode == THREE_COLOMN)
++		tile_three_columns(c->scr);
+ 	free(c);
+ }
+ 
+@@ -208,6 +213,14 @@ static void set_floating(struct client* c, bool floating, bool raise)
+ }
+ 
+ static void tile(struct screen* s)
++{
++	if (cfg.mode == MASTER_STACK)
++		tile_master_stack(s);
++	else if (cfg.mode == THREE_COLOMN)
++		tile_three_columns(s);
++};
++
++static void tile_master_stack(struct screen* s)
+ {
+ 	struct client* c;
+ 	struct screen* screen;
+@@ -295,6 +308,260 @@ static void tile(struct screen* s)
+ 	}
+ }
+ 
++static enum layout determine_layout(struct screen* s)
++{
++	struct client* c;
++	bool left = false;
++	bool right = false;
++
++	wl_list_for_each(c, &wm.tiled, tiled_link) 
++	{
++		if (!is_tiled(c, s) || c->hidden)
++			continue;
++
++		if (c->slot == LEFT)
++			left = true;
++		else if (c->slot == RIGHT)
++			right = true;
++	}
++
++	if (left && right)
++		return ALL;
++	else if (left && !right)
++		return LEFT_MASTER;
++	else if (!left && right)
++		return RIGHT_MASTER;
++	else
++		return MASTER_ONLY;
++}
++
++static void tile_three_columns(struct screen* s)
++{
++	struct client* c;
++	struct screen* screen;
++	struct swc_rectangle geom;
++	struct swc_rectangle* scr_geom;
++
++	int32_t out_gaps = cfg.gaps + cfg.border_width;
++	int32_t in_gaps = cfg.gaps + (cfg.border_width * 2);
++
++	int32_t x;
++	int32_t y;
++	uint32_t w;
++	uint32_t h;
++
++	/* if s=NULL, tile all screens */
++	if (!s) {
++		wl_list_for_each(screen, &wm.screens, link)
++			tile_three_columns(screen);
++		return;
++	}
++
++	scr_geom = &s->scr->usable_geometry;
++
++	size_t n = 0;
++	wl_list_for_each(c, &wm.tiled, tiled_link) {
++		if (is_tiled(c, s))
++			n++;
++	}
++	if (n == 0)
++		return;
++
++	/* calculate tiling area */
++	x = scr_geom->x + out_gaps;
++	y = scr_geom->y + out_gaps;
++	w = scr_geom->width - (out_gaps * 2);
++	h = scr_geom->height - (out_gaps * 2);
++
++	switch (determine_layout(s))
++	{
++		case MASTER_ONLY:
++			wl_list_for_each(c, &wm.tiled, tiled_link)
++			{
++				if (!is_tiled(c, s))
++					continue;
++				if (c->slot == MASTER)
++				{
++					geom.x = x;
++					geom.y = y;
++					geom.width  = w;
++					geom.height = h;
++				}
++				else
++					continue;
++
++				swc_window_set_geometry(c->win, &geom);
++			}
++		break;
++
++		case LEFT_MASTER:
++			wl_list_for_each(c, &wm.tiled, tiled_link)
++			{
++				if (!is_tiled(c, s))
++					continue;
++
++				if (c->slot == LEFT)
++				{
++					geom.x = x;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 20 / 100;
++					geom.height = h;
++				}
++				else if (c->slot == MASTER)
++				{
++					geom.x = x + (w - 2 * in_gaps) * 20 / 100 + in_gaps;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 80 / 100;
++					geom.height = h;
++				}
++				else
++					continue;
++
++				swc_window_set_geometry(c->win, &geom);
++			}
++		break;
++
++		case RIGHT_MASTER:
++			wl_list_for_each(c, &wm.tiled, tiled_link)
++			{
++				if (!is_tiled(c, s))
++					continue;
++
++				if (c->slot == MASTER)
++				{
++					geom.x = x;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 80 / 100;
++					geom.height = h;
++				}
++				else if (c->slot == RIGHT)
++				{
++					geom.x = x + (w - 2 * in_gaps) * 80 / 100 + in_gaps;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 20 / 100;
++					geom.height = h;
++				}
++				else
++					continue;
++
++				swc_window_set_geometry(c->win, &geom);
++			}
++		break;
++
++		case ALL:
++			wl_list_for_each(c, &wm.tiled, tiled_link)
++			{
++				if (!is_tiled(c, s))
++					continue;
++
++				if (c->slot == LEFT)
++				{
++					geom.x = x;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 20 / 100;
++					geom.height = h;
++				}
++				else if (c->slot == MASTER)
++				{
++					geom.x = x + (w - 2 * in_gaps) * 20 / 100 + in_gaps;
++					geom.y = y;
++					geom.width  = (w - 2 * in_gaps) * 60 / 100;
++					geom.height = h;
++				}
++				else if (c->slot == RIGHT)
++				{
++					geom.x = x + (w - 2 * in_gaps) * 80 / 100 + 2 * in_gaps;
++					geom.y = y;
++					geom.width = (w - 2 * in_gaps) * 20 / 100;
++					geom.height = h;
++				}
++				else
++					continue;
++
++				swc_window_set_geometry(c->win, &geom);
++			}
++		break;
++	}
++}
++
++enum slot determine_slot(struct screen* s)
++{
++    struct client* c;
++    bool has_master = false;
++    bool has_left   = false;
++    bool has_right  = false;
++
++    wl_list_for_each(c, &wm.tiled, tiled_link) 
++    {
++        if (!is_tiled(c, s) || c->hidden)
++            continue;
++
++        if (c->slot == MASTER)
++            has_master = true;
++        else if (c->slot == LEFT)
++            has_left = true;
++        else if (c->slot == RIGHT)
++            has_right = true;
++    }
++
++    if (!has_master)
++		return MASTER;
++    if (!has_left)
++		return LEFT;
++    if (!has_right)
++		return RIGHT;
++
++    return NONE;
++}
++
++void change_window_visibility(void* data, uint32_t time, uint32_t value, uint32_t state)
++{
++	(void)time;
++	(void)value;
++
++	union arg* a = data;
++	struct client *c = NULL, *select = NULL, *next = NULL;
++	enum slot slot = (enum slot)a->i;
++
++	if (state != WL_KEYBOARD_KEY_STATE_PRESSED)
++		return;
++
++	wl_list_for_each(c, &wm.tiled, tiled_link)
++	{
++		if (!is_tiled(c, c->scr))
++			continue;
++		
++		if (c->slot == slot)
++		{
++			select = c;
++			break;
++		}
++	}
++
++	if (!select)
++		return;
++	
++	if(select->hidden)
++	{
++		swc_window_show(select->win);
++		focus(select, true);
++		select->hidden = false;
++	}
++	else if (wm.sel_client == select)
++	{
++		swc_window_hide(select->win);
++		next = first_tiled(select->scr);
++		if (next == select)
++			next = last_tiled(select->scr);
++		focus(next, true);
++		select->hidden = true;
++	}
++	else
++		focus(select, true);
++
++	tile(select->scr);
++}
++
+ void focus_next(void* data, uint32_t time, uint32_t value, uint32_t state)
+ {
+ 	(void)data;
+@@ -618,6 +885,16 @@ void new_screen(struct swc_screen* scr)
+ void new_window(struct swc_window* win)
+ {
+ 	struct client* c;
++	enum slot slot = NONE;
++	if (cfg.mode == THREE_COLOMN)
++	{
++		slot = determine_slot(wm.sel_screen);
++    	if (slot == NONE)
++    	{
++        	swc_window_close(win);
++        	return;
++    	}
++	}
+ 
+ 	c = malloc(sizeof(*c));
+ 	if (!c)
+@@ -635,6 +912,8 @@ void new_window(struct swc_window* win)
+ 	c->floating = wm.global_floating;
+ 	c->fullscreen = false;
+ 	c->ws = wm.ws;
++	c->slot = slot;
++	c->hidden = false;
+ 
+ 	if (c->floating) {
+ 		wl_list_insert(&wm.floating, &c->float_link);
